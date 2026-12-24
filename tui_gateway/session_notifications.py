@@ -80,17 +80,21 @@ def _notif_verified_root(session: dict) -> str | None:
 
 
 def _notif_record_roots(persistence, session: dict) -> None:
-    """Record ``(session_key, conversation_root)`` on ``session`` and each live sibling on its profile that lacks one
-    for its current key, from the store that just answered a lineage read. ``conversation_root`` climbs every parent
-    edge, a superset of the edges ``resolve_resume_target`` walks forward, so two distinct roots prove neither tab
-    can be the other's continuation. A failed root read leaves that root unverified (fail closed); it never
-    discards the tip the caller already resolved."""
+    """Record ``(session_key, conversation_root)`` on ``session`` and each live sibling on its profile that lacks a
+    record for its current key, from the store that just answered a lineage read. ``conversation_root`` climbs every
+    parent edge, a superset of the edges ``resolve_resume_target`` walks forward, so two distinct COMPLETE roots prove
+    neither tab can be the other's continuation. The climb is bounded (100 rows): a walk that stopped early ends
+    mid-chain, so a root counts only when it is its own root; otherwise the key is recorded with no root, which
+    stays unverified for that key. A failed root read leaves that root unverified (fail closed); it never discards
+    the tip the caller already resolved."""
     for target in [session, *_notif_locked_sessions(lambda ss: _notif_profile_siblings(ss, session), [])]:
-        key = str(target.get("session_key") or "")
-        if not key or _notif_verified_root(target) is not None:
+        key, record = str(target.get("session_key") or ""), target.get("_notif_lineage_root")
+        if not key or (record and record[0] == key):
             continue
         try:
-            target["_notif_lineage_root"] = (key, str(persistence.lineage.conversation_root(key)))
+            root = str(persistence.lineage.conversation_root(key))
+            complete = str(persistence.lineage.conversation_root(root)) == root
+            target["_notif_lineage_root"] = (key, root if complete else None)
         except Exception:  # health: allow BLE001 -- the root stays unverified, so routing defers instead
             logger.debug("notification lineage root read for %s failed", key, exc_info=True)
             return

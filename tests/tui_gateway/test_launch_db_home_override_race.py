@@ -668,3 +668,52 @@ def test_unrelated_chats_keep_delivering_during_a_read_failure_only_on_verified_
     assert [e["delegation_id"] for e, _t in _route(registry, "uiOther", unrelated, _delegation("d5", "other"))] \
         == ["d5"]
     assert status_rows == [("status.update", "uiOther")] * 4
+
+
+def test_long_chain_tip_and_stale_parent_never_pass_as_unrelated_during_a_read_failure(
+        notif_poller_env, tmp_path, monkeypatch):
+    """A 101-session compression chain ``s0 -> ... -> s100``: ``conversation_root`` climbs at most 100 parent rows,
+    so the live tip ``s100`` stops at ``s1`` while its stale parent ``s99`` reaches ``s0``. Two different walk ends
+    are not two conversations: after a healthy read, a lineage failure (patched read or a real SQLite exclusive
+    lock) must requeue ``s99``'s results rather than hand them to the stale ``s99`` tab, and the tip delivers each
+    once when the store reads again."""
+    import sqlite3
+    from persistence.core.identity import SessionId
+
+    registry, status_rows = notif_poller_env
+    home = tmp_path / "profiles" / "work"
+    home.mkdir(parents=True)
+    ids = [SessionId(f"s{i}") for i in range(101)]
+    with open_persistence(profile_scope(home=home)) as db:
+        for parent, sid in zip([None, *ids], ids):
+            db.sessions.create(NewSession(session_id=sid, source="tui", model="m", parent_session_id=parent))
+            db.messages.append(sid, NewMessage(role="user", content=sid))
+            if sid != "s100":
+                db.sessions.end(sid, "compression")
+    stale_parent, tip = _live_tab(home, "s99"), _live_tab(home, "s100")
+    with server._sessions_lock:
+        server._sessions.update({"uiParent": stale_parent, "uiTip": tip})
+    store = _FlakyLineageStore(monkeypatch, only_home=home)
+    assert [e["delegation_id"] for e, _t in _route(registry, "uiTip", tip, _delegation("d0", "s99"))] == ["d0"]
+
+    store.failing = True
+    assert _route(registry, "uiParent", stale_parent, _delegation("d1", "s99")) == []
+    assert store.failures >= 1
+    store.failing = False
+    locker = sqlite3.connect(str(home / "state.db"), timeout=0.05, isolation_level=None)
+    try:
+        locker.execute("PRAGMA journal_mode=DELETE")
+        locker.execute("BEGIN EXCLUSIVE")
+        assert _route(registry, "uiParent", stale_parent, _delegation("d2", "s99")) == []
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+    assert registry.completion_queue.qsize() == 2
+
+    delivered = []
+    for _ in range(2):
+        requeued = registry.completion_queue.get_nowait()
+        assert server._notification_event_belongs_elsewhere("uiParent", stale_parent, requeued) is True
+        delivered += [e["delegation_id"] for e, _t in _route(registry, "uiTip", tip, requeued)]
+    assert sorted(delivered) == ["d1", "d2"] and registry.completion_queue.empty()
+    assert status_rows == [("status.update", "uiTip")] * 3
