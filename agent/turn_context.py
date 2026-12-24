@@ -1867,7 +1867,8 @@ def build_api_messages(
     recall_state = recall_state if recall_state is not None else TurnRecall()
     turn_recall = recall_state.request_recall(_prior, ext_prefetch_cache) if ext_prefetch_cache else ext_prefetch_cache
     # Does this request carry recall the prior rows do not show (an image row's part carries all of it)?
-    _carried = ext_prefetch_cache if has_current and isinstance(current_turn_message.get("content"), list) else turn_recall
+    _image_row = current_turn_message is not None and isinstance(current_turn_message.get("content"), list)
+    _carried = ext_prefetch_cache if _image_row else turn_recall
     recall_state.sends = isinstance(_carried, str) and bool(_carried.strip()) and (has_current or overlay is not None)
 
     api_messages = []
