@@ -187,3 +187,68 @@ def test_steps_take_precedence_over_the_stream_and_fanout_grammars(provider):
     url, _ = provider
     events = _stream(url, [{"role": "user", "content": "[[steps: Checking. > echo hi | fine]] [[stream: 2]] RIGFANOUT 2"}], DELEGATE)
     assert [json.loads(c["function"]["arguments"]) for c in _calls(events)] == [{"command": "echo hi"}]
+
+
+# ---- main ce69b19d's usage / upstream / mark / summary grammar beside the replay ----
+READ_FILE = TOOLS + [{"type": "function", "function": {"name": "read_file"}}]
+
+
+def _lines(log: Path) -> list[dict]:
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def _usage_of(events) -> list[dict]:
+    return [e["usage"] for _, e in events if e and e.get("usage")]
+
+
+def test_every_log_line_carries_whether_tools_were_on_offer_the_replay_line_too(provider):
+    url, log = provider
+    _stream(url, [{"role": "user", "content": "[turn:tt] time it [replay:tool-first]"}])
+    _post(url, [{"role": "user", "content": "plain"}])
+    _post(url, [{"role": "user", "content": "summarize"}], [])
+    entries = _lines(log)
+    assert [(e.get("replay"), e["tools"]) for e in entries] == [("tool", True), (None, True), (None, False)]
+
+
+def test_the_default_reply_reads_the_cache_usage_and_upstream_marks(provider):
+    url, _ = provider
+    events = _stream(url, [{"role": "user", "content": "go [cache:900/100] [upstream:Rig Up]"}])
+    (usage,) = _usage_of(events)
+    assert usage["prompt_tokens_details"] == {"cached_tokens": 900, "cache_write_tokens": 100}
+    assert all(e.get("provider") == "Rig Up" for _, e in events if e)
+    reads_only = _post(url, [{"role": "user", "content": "go [cache:900/-]"}])
+    assert reads_only["usage"]["prompt_tokens_details"] == {"cached_tokens": 900}
+    assert "usage" not in _post(url, [{"role": "user", "content": "go [usage:none]"}])
+
+
+def test_a_toolless_request_gets_the_synthetic_summary_even_with_a_replay_marker(provider):
+    url, log = provider
+    reply = _post(url, [{"role": "user", "content": "[turn:ts] [replay:tool-first] compact this"}], [])
+    assert reply["choices"][0]["message"]["content"].startswith("## Synthetic summary")
+    assert reply["usage"]["completion_tokens"] == 20
+    assert _lines(log)[-1].get("replay") is None
+
+
+def test_delegate_and_tool_marks_make_the_turns_first_request_call_a_tool(provider):
+    url, _ = provider
+    delegated = _stream(url, [{"role": "user", "content": "[delegate:summarize the report [cache:5/5]]"}], DELEGATE)
+    (call,) = _calls(delegated)
+    assert call["function"]["name"] == "delegate_task"
+    assert json.loads(call["function"]["arguments"]) == {"goal": "summarize the report [cache:5/5]"}
+    child = _post(url, [{"role": "user", "content": "summarize the report [tool]"}], READ_FILE)["choices"][0]
+    assert child["message"]["tool_calls"][0]["function"]["name"] == "read_file"
+
+
+@pytest.mark.parametrize("marks", ["[cache:900/100] [upstream:Rig Up]", "[usage:none]", "[delegate:other goal [tool]]] [tool]"])
+def test_the_replay_keeps_its_fixed_usage_and_dispatch_whatever_marks_ride_along(provider, marks):
+    url, log = provider
+    user = {"role": "user", "content": f"[turn:tm] time it [replay:tool-first] {marks}"}
+    first = _stream(url, [user], DELEGATE + [{"type": "function", "function": {"name": "read_file"}}])
+    (call,) = _calls(first)
+    assert json.loads(call["function"]["arguments"]) == {"command": "sleep 2"}
+    assert _usage_of(first) == [{"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}]
+    assert not any(e.get("provider") for _, e in first if e)
+    answer = _stream(url, [user, {"role": "assistant", "tool_calls": [call]},
+                           {"role": "tool", "tool_call_id": call["id"], "content": "ok"}])
+    assert "".join(_delta(e).get("content") or "" for _, e in answer).startswith("REPLAY-ANSWER")
+    assert [(e["replay"], e["turn"], e["tools"]) for e in _lines(log)] == [("tool", "tm", True), ("answer", "tm", True)]
