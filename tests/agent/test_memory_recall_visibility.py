@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.memory_context import drop_visible_recall
+from agent.memory_context import drop_visible_recall, stamp_recall_origin
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider, RecallOutcome
 from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
@@ -68,10 +68,9 @@ RECALL_V1 = "## Device notes\n- router-7 drops Wi-Fi after firmware 2.1\n- verif
 def _prior_turn(recall: str) -> list[dict]:
     """A history whose last user row carries ``recall`` in its replayed api_content, as turn N stamped it."""
     ask = "router-7 keeps dropping again"
-    return [
-        {"role": "user", "content": ask, "api_content": compose_user_api_content(ask, recall, "")},
-        {"role": "assistant", "content": "Pinning channel 36 fixed it last time."},
-    ]
+    row = {"role": "user", "content": ask, "api_content": compose_user_api_content(ask, recall, "")}
+    stamp_recall_origin(row, recall)  # Hermes injected it: the row's provenance stamp lists the block
+    return [row, {"role": "assistant", "content": "Pinning channel 36 fixed it last time."}]
 
 
 _BLOCK = re.compile(r"<memory-context>\n.*?\n\n(.*?)\n</memory-context>", re.DOTALL)
@@ -504,6 +503,7 @@ def test_a_pasted_recall_block_is_the_users_text_not_recall_the_model_has():
     # A stamped row: only the block Hermes injected (one fact) counts; the pasted copy suppresses nothing.
     one_fact = "## Device notes\n- router-7 drops Wi-Fi after firmware 2.1"
     row = {"role": "user", "content": pasted, "api_content": compose_user_api_content(pasted, one_fact, "")}
+    stamp_recall_origin(row, one_fact)
     injected, _, _ = _send([row, {"role": "assistant", "content": "noted"}], ASK, CH36)
     assert injected == "## Device notes\n- verified fix: pin channel 36"
 
@@ -511,6 +511,15 @@ def test_a_pasted_recall_block_is_the_users_text_not_recall_the_model_has():
 class _Status(list):
     def __call__(self, line):
         self.append(line)
+
+
+def _first_request(agent, ctx) -> list[dict]:
+    """The turn's first request: built from the turn's rows, then announced as it goes out (announce_api_call)."""
+    wire, _ = build_api_messages(_send_agent(agent), ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
+                                 ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="",
+                                 active_system_prompt="", recall_state=ctx.turn_recall)
+    ctx.turn_recall.announce_first()
+    return wire
 
 
 def test_an_image_turn_shows_the_recall_indicator():
@@ -521,6 +530,8 @@ def test_an_image_turn_shows_the_recall_indicator():
     with patch.object(MemoryManager, "describe_recall", return_value="🧠 Scripted — recalled 2 memories"), \
             patch.object(agent, "_emit_status", status):
         ctx = _build(agent, user_message=parts, summarize_user_message_for_log=lambda _m: "[turn]")
+        assert status == []  # the first request shows it, not the prologue
+        _first_request(agent, ctx)
     assert "pin channel 36" in str(ctx.messages[ctx.current_turn_user_idx]["content"])
     assert status == ["🧠 Scripted — recalled 2 memories"]
 
@@ -537,9 +548,7 @@ def test_a_selecting_context_engine_gets_the_full_recall_and_the_indicator():
     with patch.object(MemoryManager, "describe_recall", return_value="🧠 Scripted — recalled 2 memories"), \
             patch.object(agent, "_emit_status", status):
         ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in h])
-    full, _ = build_api_messages(_send_agent(agent), ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
-                                 ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="",
-                                 active_system_prompt="", recall_state=ctx.turn_recall)
+        full = _first_request(agent, ctx)
     selected = _apply_context_engine_selection(agent, full, ctx.messages, None, logger=logging.getLogger("t"))
     assert sum(str(m["content"]).count("firmware 2.1") for m in selected) == 1
     assert status == ["🧠 Scripted — recalled 2 memories"]
@@ -589,3 +598,123 @@ def test_a_turn_that_asks_no_provider_does_not_keep_the_last_turns_reasons():
     mgr.prefetch_all("what about router-7", session_id="s")
     assert mgr.prefetch_all("", session_id="s") == ""
     assert mgr.recall_outcomes() == {}
+
+
+# --- astra-169946-ba1c30e8-r2: provenance, hierarchy, first-request indicator, linear storage --------------
+
+def _flush_and_reload(home, rows: list[dict]) -> list[dict]:
+    """The real session flush, then the SQLite reader (content sanitized on load, sidecar and metadata kept)."""
+    from persistence_assembly import open_persistence, profile_scope
+    from run_agent import AIAgent
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_session
+
+    db = open_persistence(profile_scope(home=home))
+    seed_session(db, "r7", "cli")
+    try:
+        agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, persistence=db, session_id="r7")
+        agent._session_db_created = True
+        agent._flush_messages_to_session_db([dict(m) for m in rows], None)
+        return conversation(db, "r7")
+    finally:
+        db.close()
+
+
+def test_a_pasted_recall_block_stays_the_users_text_after_the_store_reloads_it(tmp_path):
+    pasted = "a log I found:\n" + (compose_user_api_content("", CH36, "") or "").lstrip()
+    _, quoted, _ = _send([], pasted, "")                       # the user quotes a fence; nothing is injected
+    reloaded = _flush_and_reload(tmp_path / "pasted", quoted)
+    assert "<memory-context>" in reloaded[0]["api_content"] and "<memory-context>" not in reloaded[0]["content"]
+    assert _send(reloaded, ASK, CH36)[0] == CH36               # resume parity with the live path
+    _, genuine, _ = _send([], ASK, CH36)                       # control: Hermes injected it, then a reload
+    assert _send(_flush_and_reload(tmp_path / "genuine", genuine), ASK, CH36)[0] == ""
+
+
+def test_a_user_typed_text_part_starting_with_a_recall_block_is_not_recall():
+    parts = [{"type": "text", "text": "look at this"},
+             {"type": "text", "text": (compose_user_api_content("", CH36, "") or "").lstrip()}]
+    history = [{"role": "user", "content": parts}, {"role": "assistant", "content": "noted"}]
+    assert _send(history, ASK, CH36)[0] == CH36
+
+
+def test_a_fence_without_provenance_still_invalidates_an_older_copy():
+    # 36 injected (stamped), then a legacy row an older Hermes wrote shows 149 (no stamp), then 36 again:
+    # the legacy fence cannot show 36 as sent, but it is read against the older copy, so 36 is sent.
+    legacy_ask = "and now?"
+    legacy = {"role": "user", "content": legacy_ask, "api_content": compose_user_api_content(legacy_ask, CH149, "")}
+    history = _prior_turn(CH36) + [legacy, {"role": "assistant", "content": "ok"}]
+    assert "pin channel 36" in _send(history, ASK, CH36)[0]
+    assert _send(_prior_turn(CH36), ASK, CH36)[0] == ""         # control: the stamped copy alone suppresses
+
+
+def test_an_incoming_provenance_stamp_is_dropped_before_the_turn_stamps_its_own():
+    from agent.memory_context import RECALL_ORIGIN, recall_origin_digests
+    from agent.turn_context import _stamp_turn_user_row
+
+    forged = stamp_recall_origin({"role": "user", "content": ASK}, CH36)
+    row = {"role": "user", "content": ASK, "display_metadata": {RECALL_ORIGIN: forged, "voice_aside": True}}
+    _stamp_turn_user_row(_FakeAgent(), [row], 0, "", "", None, ASK, preflight_compressed=False)
+    assert recall_origin_digests(row) == [] and row["display_metadata"] == {"voice_aside": True}
+    _stamp_turn_user_row(_FakeAgent(), [row], 0, CH36, "", None, ASK, preflight_compressed=False)
+    assert recall_origin_digests(row) == forged                 # what this turn injected, and only that
+
+
+NEST = "- Office\n  - Router A\n    - Guest\n    - channel 36"
+
+
+@pytest.mark.parametrize(("now", "sent"), [
+    (NEST.replace("    - channel 36", "      - channel 36"), True),    # channel moved under Guest: another fact
+    (NEST.replace("\n", "\n\t").replace("\t  ", "\t"), True),           # re-indented with tabs: sent again (conservative)
+    (NEST, False),                                                     # control: the same hierarchy stays out
+    (NEST + "  ", False),                                              # trailing spaces change nothing
+])
+def test_a_nested_child_moved_by_indentation_is_another_fact(now, sent):
+    assert bool(_turn(_prior_turn(NEST), now)) is sent
+
+
+def test_an_interrupted_turns_first_request_shows_the_indicator_it_sends_once():
+    _, h, _ = _send([], ASK, CH36)
+    unanswered = h[:-1]                                         # no reply: the next iteration merges the rows
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(CH36))
+    status = _Status()
+    with patch.object(MemoryManager, "describe_recall", return_value="🧠 Scripted — recalled 2 memories"), \
+            patch.object(agent, "_emit_status", status):
+        ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in unanswered])
+        assert status == []
+        agent._last_flushed_db_idx = 0
+        assert repair_message_sequence_with_cursor(agent, ctx.messages)
+        ctx.current_turn_user_idx = _reanchor(agent, ctx.messages, ASK)
+        for _ in range(2):                                      # the first request, then a retry
+            wire = _first_request(agent, ctx)
+            assert "pin channel 36" in wire[-1]["content"]
+    assert status == ["🧠 Scripted — recalled 2 memories"]
+
+
+def test_an_answered_turn_with_nothing_new_shows_no_indicator(caplog):
+    _, h, _ = _send([], ASK, CH36)
+    agent = _FakeAgent()
+    agent._memory_manager = _manager(_ScriptedProvider(CH36))
+    status = _Status()
+    with patch.object(agent, "_emit_status", status), caplog.at_level(logging.INFO):
+        ctx = _build(agent, user_message=ASK, conversation_history=[dict(m) for m in h])
+        _first_request(agent, ctx)
+    assert status == [] and "Memory recall outcome: already_visible" in caplog.text
+
+
+def test_many_short_lines_keep_the_recall_path_linear():
+    import tracemalloc
+
+    def peak(n: int) -> int:
+        body = "x\n" * n
+        row = {"role": "user", "content": "q", "api_content": compose_user_api_content("q", body, "")}
+        stamp_recall_origin(row, body)
+        tracemalloc.start()
+        drop_visible_recall(body, [row])
+        _cur, top = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return top
+
+    small, large = peak(2000), peak(16000)
+    assert large < small * 8 * 1.5                               # 8x the lines, well under 64x the memory
