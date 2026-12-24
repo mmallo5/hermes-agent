@@ -18,6 +18,22 @@ from tests.waiting import wait_until
 
 PROVIDER = Path(__file__).resolve().parents[2] / "scripts" / "desktop_rig" / "fake_provider.py"
 TOOLS = [{"type": "function", "function": {"name": "terminal"}}]
+# The provider runs with time.sleep recorded: every call's duration is appended to sleeps.jsonl beside
+# the request log, and only the replay's 50 ms chunk pacing (which done_t is measured against) really
+# sleeps. A test then asserts which pauses a request took, never how long it ran on this runner.
+CHUNK_PACING_S = 0.05
+_RECORDING_LAUNCHER = """
+import json, runpy, sys, time
+out, limit, sys.argv = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+real = time.sleep
+def recorded(seconds):
+    with open(out, "a", encoding="utf-8") as f:
+        f.write(json.dumps(seconds) + "\\n")
+    if seconds <= limit:
+        real(seconds)
+time.sleep = recorded
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 @pytest.fixture
@@ -27,7 +43,7 @@ def provider(tmp_path: Path):
         port = s.getsockname()[1]
     log = tmp_path / "requests.jsonl"
     env = dict(os.environ, RIG_CHILD_SECONDS="0.6")
-    proc = subprocess.Popen([sys.executable, str(PROVIDER), str(port), str(log)],
+    proc = subprocess.Popen([sys.executable, "-c", _RECORDING_LAUNCHER, str(_sleeps_file(log)), str(CHUNK_PACING_S), str(PROVIDER), str(port), str(log)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 
     def up() -> bool:
@@ -43,6 +59,16 @@ def provider(tmp_path: Path):
     finally:
         proc.terminate()
         proc.wait(5)
+
+
+def _sleeps_file(log: Path) -> Path:
+    return log.with_name("sleeps.jsonl")
+
+
+def _sleeps(log: Path) -> list[float]:
+    """Every time.sleep duration the provider called so far, in order."""
+    path = _sleeps_file(log)
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
 def _stream(url: str, messages: list[dict], tools: list[dict] = TOOLS) -> list[tuple[float, dict | None]]:
@@ -151,7 +177,7 @@ def test_scripted_steps_play_one_reply_per_step_streamed_and_not(provider):
 
 
 def test_rigfanout_delegates_n_tasks_and_each_child_answers_after_its_delay(provider):
-    url, _ = provider
+    url, log = provider
     user = {"role": "user", "content": "split it RIGFANOUT 3"}
     events = _stream(url, [user], DELEGATE)
     (call,) = _calls(events)
@@ -166,19 +192,23 @@ def test_rigfanout_delegates_n_tasks_and_each_child_answers_after_its_delay(prov
     back = _stream(url, [user, {"role": "assistant", "tool_calls": [call]},
                          {"role": "tool", "tool_call_id": call["id"], "content": "3 done"}], DELEGATE)
     assert not _calls(back) and "".join(_delta(e).get("content") or "" for _, e in back) == "done"
-    started = time.time()
+    before = len(_sleeps(log))
     child = _stream(url, [{"role": "user", "content": goals[1]}])
-    assert time.time() - started >= 0.55 and "".join(_delta(e).get("content") or "" for _, e in child) == "done"
+    assert "".join(_delta(e).get("content") or "" for _, e in child) == "done"
+    assert _sleeps(log)[before:] == [0.6]  # the child took its RIG_CHILD_SECONDS pause before answering
 
 
 @pytest.mark.parametrize("other", ["[[steps: Checking. > echo nope | fine]]", "RIGFANOUT 2", "[[stream: 2]]", "[[slow: 2]]"])
 def test_a_replay_marker_takes_precedence_over_the_other_grammars(provider, other):
-    # Merged dispatch: rig-tool-call > replay > [[slow]] > [[steps]] > tool loops > [[stream]] > RIGFANOUT.
+    # do_POST: a rig-tool-call in the turn rules the replay out; otherwise a replay marker on a streamed
+    # request with tools is answered and logged first and the handler returns. Only other requests reach
+    # main's order: the [[slow]] pause, then rig-tool-call, [[steps]] (after its 1 s pause), the tool
+    # loops, [[stream]], RIGFANOUT, the [delegate:..]] / [tool] marks and the default reply.
     url, log = provider
-    started = time.time()
     events = _stream(url, [{"role": "user", "content": f"[turn:tp] time it [replay:tool-first] {other}"}], DELEGATE)
     assert [json.loads(c["function"]["arguments"]) for c in _calls(events)] == [{"command": "sleep 2"}]
-    assert time.time() - started < 1.5  # the replay is never held by [[slow]] or the step pause
+    # the replay took only its chunk pacing: no [[slow]] pause and no step pause ran before (or for) it
+    assert set(_sleeps(log)) == {CHUNK_PACING_S}
     entry = [json.loads(line) for line in log.read_text().splitlines()][-1]
     assert (entry["replay"], entry["turn"]) == ("tool", "tp")
 

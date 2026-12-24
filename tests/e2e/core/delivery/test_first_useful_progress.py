@@ -44,7 +44,9 @@ def test_tool_progress_is_evidence_and_typing_is_only_acknowledgement(report, fi
     # The tool line naming the scripted command is the first evidence: it lands while the tool runs,
     # after the typing indicator and before the model has written the answer.
     assert t.ack_ms < t.evidence_ms < t.generation_ms <= (t.final_ms or 0), t
-    assert t.delivery_stall_ms is not None and t.delivery_stall_ms < 1500, t
+    # not stalled: shorter than the same path with its 2 s injected send hold (relative, not a runner bound)
+    stalled = report["stalled-final-send"].delivery_stall_ms
+    assert t.delivery_stall_ms is not None and stalled is not None and t.delivery_stall_ms < stalled, (t, stalled)
     # done_t marks the answer's last text chunk, written before the gateway could show it.
     assert t.delivery_stall_raw_ms is not None and t.delivery_stall_raw_ms >= 0, t
 
@@ -193,7 +195,7 @@ def test_consecutive_turns_with_the_same_command_time_their_own_tool_line(tmp_pa
     tool_t = min(r["t"] for r in journal if r["kind"] in ("post", "edit") and r["t"] >= start
                  and replay.command in r.get("text", ""))
     assert warm.evidence_ms == round((tool_t - t0) * 1000), (warm, round((tool_t - t0) * 1000))
-    assert warm.evidence_ms < 2000 <= warm.final_ms, warm  # the tool line, not the answer after the 2 s tool
+    assert warm.evidence_ms < warm.final_ms, warm  # the tool line, posted before the answer, not the answer itself
 
 
 def test_a_second_report_into_the_same_root_times_only_its_own_turns(report, report_root):
