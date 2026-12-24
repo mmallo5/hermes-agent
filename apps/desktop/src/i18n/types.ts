@@ -1986,16 +1986,35 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
         /** Shown instead when that machine's default Chromium has never been launched (no profile yet). */
         unavailableNoProfile: string
         reimportSignins: string
+        /** In place of the re-import action while an import runs (it starts a browser, so it takes seconds). */
+        importingSignins: string
         signinsImportedTitle: string
         signinsImported: (count: number) => string
         signinsRemote: string
         signinsFailed: string
+        picker: {
+          browserLabel: string
+          browserDescription: string
+          profileLabel: string
+          profileDescription: string
+          systemDefault: string
+          systemDefaultNamed: (browser: string) => string
+          lastUsed: string
+          lastUsedNamed: (profile: string) => string
+          notInstalled: string
+          noProfile: string
+          noAccess: string
+          noAccessHelp: (browser: string) => string
+          failedLoad: string
+          browsingAs: (target: string) => string
+        }
         prompt: {
           title: string
           body: string
           bulletSnapshot: string
           bulletLiveProfile: string
           bulletLocal: string
+          bulletTarget: (target: string) => string
           dontShowAgain: string
           notNow: string
           enable: string
@@ -4622,6 +4641,12 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       failedOne: string
       failedMany: (count: number) => string
       statusRunning: string
+      /** Delegate card summary: settled children of the call, out of all of them. */
+      delegateDone: (done: number, total: number) => string
+      delegateRunning: (count: number) => string
+      /** Children not started yet (queued behind the call's running window) or not being watched. */
+      delegateWaiting: (count: number) => string
+      delegateCancelled: (count: number) => string
       statusError: string
       statusRecovered: string
       statusDone: string
