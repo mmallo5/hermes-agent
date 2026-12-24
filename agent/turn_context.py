@@ -1712,10 +1712,10 @@ def build_turn_context(
         agent, original_user_message, turn_author, previous_user_message)
     # What the first request sends of it: judged on the prefix build_api_messages will replay.
     turn_recall = TurnRecall()
+    _current_row = messages[current_turn_user_idx] if 0 <= current_turn_user_idx < len(messages) else None
     first_recall = memory_context.arm_recall_announcement(
-        agent, turn_recall, ext_prefetch_cache, messages[:current_turn_user_idx],
-        judge=not (0 <= current_turn_user_idx < len(messages)
-                   and isinstance(messages[current_turn_user_idx].get("content"), list)))
+        agent, turn_recall, ext_prefetch_cache, messages[:current_turn_user_idx], current=_current_row,
+        judge=not (_current_row is not None and isinstance(_current_row.get("content"), list)))
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
@@ -1862,10 +1862,11 @@ def build_api_messages(
     canonical_messages = alias_duplicate_occurrence_wire_ids(canonical_messages)
 
     # This turn's recall minus what the rows this request replays before it still show as current.
-    _prior = (canonical_messages[:len(canonical_messages) - (len(messages) - split)] if has_current
-              else [m for m in canonical_messages if m is not overlay])
+    _root = len(canonical_messages) - (len(messages) - split)
+    _prior = canonical_messages[:_root] if has_current else [m for m in canonical_messages if m is not overlay]
+    _judged = memory_context.judged_prefix(agent, _prior, current_turn_message, canonical_messages[_root + 1:] if has_current else ())
     recall_state = recall_state if recall_state is not None else TurnRecall()
-    turn_recall = recall_state.request_recall(_prior, ext_prefetch_cache) if ext_prefetch_cache else ext_prefetch_cache
+    turn_recall = recall_state.request_recall(_judged, ext_prefetch_cache) if ext_prefetch_cache else ext_prefetch_cache
     # Does this request carry recall the prior rows do not show (an image row's part carries all of it)?
     _image_row = current_turn_message is not None and isinstance(current_turn_message.get("content"), list)
     _carried = ext_prefetch_cache if _image_row else turn_recall

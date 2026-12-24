@@ -436,8 +436,49 @@ class TurnRecall:
         return self._memo[(recall, shown)]
 
 
+def recall_survivors(agent: Any, prior: list[Any], later: Iterable[Any] = ()) -> list[Any]:
+    """The rows of ``prior`` whose recall the request that goes out demonstrably still carries.
+
+    Every route sends every row it is given, except a native-compaction Responses request that replays a
+    checkpoint: the converter keeps the rows after the newest checkpoint and only a token budget of older
+    user rows, newest first, an oversized ask truncated head-first and everything older dropped
+    (``native_compaction.prune_pre_checkpoint_items``). That retention is not evidence a fact reaches the
+    model, so only rows after the newest checkpoint carrier count; a carrier among this turn's ``later``
+    rows (a checkpoint landed mid-turn) leaves none. Re-evaluated per request, so a route or checkpoint
+    change between attempts re-judges. Off the Codex Responses route this is one attribute read."""
+    if getattr(agent, "api_mode", None) != "codex_responses":
+        return prior
+    from session_rules.checkpoints import newest_checkpoint_carrier
+
+    rows = [*prior, *later]
+    carrier = newest_checkpoint_carrier(rows, "codex_reasoning_items")
+    if carrier < 0:
+        return prior
+    try:
+        from agent.codex_responses_adapter import native_replay_route
+
+        replays = native_replay_route(agent) is not None
+    except Exception:  # an unresolvable route may still prune: count nothing before the checkpoint
+        logger.debug("native replay route unresolved; judging recall after the checkpoint only", exc_info=True)
+        replays = True
+    return prior[carrier + 1:] if replays else prior
+
+
+def judged_prefix(agent: Any, prior: list[Any], current: Optional[Mapping[str, Any]] = None,
+                  later: Iterable[Any] = ()) -> list[Any]:
+    """What a request's recall is judged against: the surviving prior rows (``recall_survivors``), then the
+    current user row's own fences as INVALIDATORS only. A fence the user quotes in this ask is on the wire
+    after every prior copy: it can make an older copy stale (``drop_visible_recall``) but, stripped of the
+    row's provenance, never shows a fact as already sent. This turn's own injection there asserts only
+    facts the recall asserts, so it invalidates nothing."""
+    rows = recall_survivors(agent, prior, later)
+    if isinstance(current, Mapping) and current.get("role") == "user":
+        rows = [*rows, {"role": "user", "content": current.get("content"), "api_content": current.get("api_content")}]
+    return rows
+
+
 def arm_recall_announcement(agent: Any, turn_recall: TurnRecall, recall: str, history: list[Any], *,
-                            judge: bool = True) -> str:
+                            judge: bool = True, current: Optional[Mapping[str, Any]] = None) -> str:
     """Judge ``recall`` on the prefix the turn's first request replays (``build_turn_context``) and arm the
     recall indicator; returns the part the turn-start stamp carries.
 
@@ -453,8 +494,8 @@ def arm_recall_announcement(agent: Any, turn_recall: TurnRecall, recall: str, hi
     from agent.replay_cleanup import canonicalize_replay_history
 
     turn_recall.judge = not _engine_overrides_hook(agent.context_compressor, "select_context")
-    first = turn_recall.request_recall(
-        canonicalize_replay_history(history, now=agent._current_turn_timestamp), recall) if judge else recall
+    first = turn_recall.request_recall(judged_prefix(
+        agent, canonicalize_replay_history(history, now=agent._current_turn_timestamp), current), recall) if judge else recall
     turn_recall.left_out = first != recall
 
     def _announce(sends: bool) -> None:
