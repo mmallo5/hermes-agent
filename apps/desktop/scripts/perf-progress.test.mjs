@@ -377,6 +377,19 @@ describe('turn ids across legs sharing one provider log', () => {
 
     expect(() => generationDoneAt(log, 'x')).toThrow(SyntaxError)
   })
+
+  it('reads around a line the provider is still writing, but not around a complete malformed one', () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'perf-progress-')), 'requests.jsonl')
+    const done = JSON.stringify({ turn: 'x', replay: 'answer', done_t: 1 })
+    // the provider is mid-append: the next line's prefix is on disk, its rest and newline are not
+    writeFileSync(log, `${done}\n{"t": 179`)
+    expect(generationDoneAt(log, 'x')).toBe(1_000)
+    expect(streamDoneAt(log, 'x')).toBeNull()
+
+    // once a line is complete it is judged: a malformed one still throws
+    writeFileSync(log, `${done}\n{"t": 179\n`)
+    expect(() => generationDoneAt(log, 'x')).toThrow(SyntaxError)
+  })
 })
 
 describe('first-progress attribution: the user echo is acknowledgement only', () => {

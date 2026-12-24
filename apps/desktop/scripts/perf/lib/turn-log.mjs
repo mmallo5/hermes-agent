@@ -19,7 +19,9 @@ export const turnId = (runId, n) => `${runId}-${n}`
 
 /**
  * The model's completion (epoch ms) of `turn`'s `replay` request from the provider log, or null.
- * A malformed line throws: a corrupted log is reported, never read around.
+ * A malformed line throws: a corrupted log is reported, never read around. Only newline-terminated
+ * lines count: the provider (a threaded server shared by legs) may be appending while this reads, and
+ * a line it has not finished writing yet is not corruption.
  */
 export function completionAt(providerLog, turn, replay) {
   if (!providerLog || !existsSync(providerLog)) {
@@ -28,6 +30,7 @@ export function completionAt(providerLog, turn, replay) {
 
   const entry = readFileSync(providerLog, 'utf8')
     .split('\n')
+    .slice(0, -1) // the segment after the last newline is a line still being written (or empty)
     .filter(line => line.trim())
     .map(line => JSON.parse(line))
     .findLast(e => e.replay === replay && e.turn === turn)
