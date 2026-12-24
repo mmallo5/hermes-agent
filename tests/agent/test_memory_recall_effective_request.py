@@ -9,6 +9,7 @@ user quotes there can make an older copy stale, while never counting as recall t
 from __future__ import annotations
 
 import logging
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -26,7 +27,7 @@ CHECKPOINT = {"type": "compaction", "encrypted_content": "opaque-checkpoint"}
 OVERSIZED = "NEWER ASK: inspect this capture. " + "x" * (64_000 * 4 + 4_000)  # past the 64k retention budget
 
 
-def _codex(agent: _FakeAgent, native: bool = True) -> _FakeAgent:
+def _codex(agent: Any, native: bool = True) -> Any:
     agent.api_mode, agent.provider, agent.requested_provider = "codex_responses", "openai-codex", "openai-codex"
     agent.base_url, agent.model = "https://chatgpt.com/backend-api/codex", "gpt-5.6-codex"
     agent.codex_responses_native_compaction, agent.compression_enabled = native, True
@@ -43,9 +44,9 @@ class _Codex:
     """One turn on the native Codex route: the real prologue, build_api_messages and Responses transport."""
 
     def __init__(self, history, recall, ask, *, native=True):
-        self.agent = _codex(_FakeAgent(), native)
+        self.agent: Any = _codex(_FakeAgent(), native)
         self.agent._memory_manager = _manager(_ScriptedProvider(recall))
-        self.status = _Status()
+        self.status: Any = _Status()
         self.agent._emit_status = self.status
         self.ctx = _build(self.agent, user_message=ask, conversation_history=[dict(m) for m in history])
 

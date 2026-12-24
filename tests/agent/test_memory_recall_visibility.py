@@ -14,6 +14,7 @@ import re
 import threading
 import time
 import types
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -169,7 +170,7 @@ def _send(history: list[dict], ask: str, recall: str) -> tuple[str, list[dict], 
     """One real turn: the prologue stamps this turn's row, then the request is built from it.
 
     Returns ``(recall the current row sent, transcript after the turn, the user messages the provider received)``."""
-    agent = _FakeAgent()
+    agent: Any = _FakeAgent()
     agent._memory_manager = _manager(_ScriptedProvider(recall))
     ctx = _build(agent, user_message=ask, conversation_history=[dict(m) for m in history])
     # The iteration repairs role alternation (and re-anchors this turn) before building the request.
@@ -403,7 +404,7 @@ def test_a_plugin_sidecar_is_kept_byte_for_byte_and_only_ever_extended():
     for stamp in (plugin_stamp, other_stamp):
         row = {"role": "user", "content": ask2, "api_content": stamp}
         messages = prior + [row]
-        agent = _FakeAgent()
+        agent: Any = _FakeAgent()
         agent._current_turn_timestamp = time.time()
         send = _send_agent(agent)
         for _ in range(2):  # recall fully visible: the stamp goes out untouched and is never rewritten
@@ -676,7 +677,7 @@ def test_a_nested_child_moved_by_indentation_is_another_fact(now, sent):
 def test_an_interrupted_turns_first_request_shows_the_indicator_it_sends_once():
     _, h, _ = _send([], ASK, CH36)
     unanswered = h[:-1]                                         # no reply: the next iteration merges the rows
-    agent = _FakeAgent()
+    agent: Any = _FakeAgent()
     agent._memory_manager = _manager(_ScriptedProvider(CH36))
     status = _Status()
     with patch.object(MemoryManager, "describe_recall", return_value="🧠 Scripted — recalled 2 memories"), \
