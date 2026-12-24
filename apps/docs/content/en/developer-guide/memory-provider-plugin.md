@@ -293,7 +293,11 @@ labels, prose). A changed detail, the same bullet under another parent heading, 
 moved under another parent by indentation alone is a new fact (indentation counts relative to the
 bullet). Only blocks Hermes itself injected count as visible: a recall block a user pasted into a
 message, typed into an image turn or that a release before this rule wrote is never a reason to leave
-a fact out, though any such block showing a different fact still makes earlier copies stale.
+a fact out, though any such block showing a different fact still makes earlier copies stale. That
+includes a block quoted in the message being answered, which the request sends after every earlier
+copy. Visible means visible in the request that is sent: on a Codex Responses route that replays a
+native compaction checkpoint, only blocks after the newest checkpoint count, because older user rows
+are kept only within a retention budget.
 Nothing is injected when every fact and heading of the new block is already visible. A fact is only
 left out while it is still the latest word: if a later block shows a fact your provider no longer
 returns (a possible correction), the earlier facts are injected again, so a value that changes back
