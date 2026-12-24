@@ -40,6 +40,34 @@ const REPLAY = {
 
 // Samples only the NEWEST turn at the animation frame after each DOM change and classifies it in
 // the page: { at, shown, evidence, final, working }. A sample is kept when its class changes.
+// `shown` reads the whole human/assistant pair (the user's own echo is acknowledgement), but evidence
+// and final read only what is NOT the user's message: the echo carries the prompt and the generated
+// [turn:<id>] tag, and a prompt may quote the answer or name an evidence marker.
+// Work text = the visible text of a pair outside its user message(s): innerText (what is painted) of
+// every subtree holding no user message, recursing only into the ones that do.
+// Classifies the newest pair: { shown, evidence, final }. Self-contained: serialized into the page.
+export function classifyPair(pair, { evidence, answer, userSelector }) {
+  if (!pair) {
+    return { shown: false, evidence: false, final: false }
+  }
+
+  const visit = el => {
+    if (el.matches(userSelector)) {
+      return ''
+    }
+
+    if (!el.querySelector(userSelector)) {
+      return el.innerText
+    }
+
+    return [...el.children].map(visit).join('\n')
+  }
+
+  const work = visit(pair)
+
+  return { shown: pair.innerText.trim() !== '', evidence: evidence.some(e => work.includes(e)), final: work.includes(answer) }
+}
+
 const recorder = (baseTurns, { evidence, answer }) => `(async () => {
   window.__FIRST_PROGRESS__?.stop()
   const { $busy } = await import('/src/store/session.ts')
@@ -50,8 +78,8 @@ const recorder = (baseTurns, { evidence, answer }) => `(async () => {
   const sample = () => {
     queued = false
     const turns = document.querySelectorAll(${JSON.stringify(SELECTORS.turnPair)})
-    const text = turns.length > ${baseTurns} ? turns[turns.length - 1].innerText : ''
-    const f = { at: Date.now(), shown: text.trim() !== '', evidence: evidence.some(e => text.includes(e)), final: text.includes(answer), working: $busy.get() === true }
+    const pair = turns.length > ${baseTurns} ? turns[turns.length - 1] : null
+    const f = { at: Date.now(), ...(${classifyPair.toString()})(pair, { evidence, answer, userSelector: ${JSON.stringify(SELECTORS.userMessage)} }), working: $busy.get() === true }
     const last = frames[frames.length - 1]
     if (!last || last.shown !== f.shown || last.evidence !== f.evidence || last.final !== f.final || last.working !== f.working) frames.push(f)
   }
@@ -226,32 +254,44 @@ async function turn(cdp, { prompt, evidence, answer, providerLog, timeoutMs, rea
   await typeIntoComposer(cdp, text, { cps: 120 })
   await assertComposerHolds(cdp, text)
   await cdp.eval(recorder(baseTurns, { evidence, answer }))
-  await cdp.eval('window.__FIRST_PROGRESS__.armed = true')
-  const submitAt = Date.now()
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+  let frames = null
+  let settled = false
+  let submitAt
 
-  const deadline = Date.now() + timeoutMs
-  let settledSince = null
+  try {
+    await cdp.eval('window.__FIRST_PROGRESS__.armed = true')
+    submitAt = Date.now()
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
 
-  while (Date.now() < deadline) {
-    await sleep(200)
-    const state = await cdp.eval(`(() => {
-      const f = window.__FIRST_PROGRESS__.frames
-      const last = f[f.length - 1]
-      return { n: f.length, done: !!last && last.final && !last.working }
-    })()`)
+    const deadline = Date.now() + timeoutMs
+    let settledSince = null
 
-    if (state.done) {
-      settledSince = settledSince?.n === state.n ? settledSince : { n: state.n, at: Date.now() }
+    while (Date.now() < deadline) {
+      await sleep(200)
+      const state = await cdp.eval(`(() => {
+        const f = window.__FIRST_PROGRESS__.frames
+        const last = f[f.length - 1]
+        return { n: f.length, done: !!last && last.final && !last.working }
+      })()`)
 
-      if (Date.now() - settledSince.at >= 1200) {
-        break
+      if (state.done) {
+        settledSince = settledSince?.n === state.n ? settledSince : { n: state.n, at: Date.now() }
+
+        if (Date.now() - settledSince.at >= 1200) {
+          settled = true
+          break
+        }
       }
     }
+  } finally {
+    // the recorder (and the hold's arming) never outlives its turn, whatever ended it
+    frames = await cdp.eval('(() => { window.__FIRST_PROGRESS__.stop(); return window.__FIRST_PROGRESS__.frames })()').catch(() => null)
   }
 
-  const frames = await cdp.eval('(() => { window.__FIRST_PROGRESS__.stop(); return window.__FIRST_PROGRESS__.frames })()')
+  if (!settled) {
+    throw new Error(`turn ${turnId} did not settle within ${timeoutMs} ms (answer painted and the chat idle); its timeline is incomplete`)
+  }
 
   return {
     turn: turnId,
@@ -259,6 +299,22 @@ async function turn(cdp, { prompt, evidence, answer, providerLog, timeoutMs, rea
     splashes_closed: readiness.splashes_closed,
     ...progressTimeline(frames, { submitAt, generationDoneAt: generationDoneAt(providerLog, turnId) })
   }
+}
+
+/**
+ * Why a finished turn's timeline cannot be used, or null. Checked per turn inside the run's protected
+ * section, so a rejected turn waits for idle and no later prompt is typed after it.
+ */
+export function turnGap(timeline, withProviderLog) {
+  if (timeline.evidence_ms === null || timeline.final_ms === null || timeline.settled_ms === null) {
+    return `no evidence/answer/settled state painted for turn ${timeline.turn}; is the replay backend connected?`
+  }
+
+  if (withProviderLog && timeline.generation_ms === null) {
+    return `no model completion logged for turn ${timeline.turn} in --provider-log`
+  }
+
+  return null
 }
 
 const p50 = (timelines, key) => {
@@ -318,6 +374,11 @@ export default {
           }
 
           const timeline = await turn(cdp, turnOpts, id)
+          const gap = turnGap(timeline, Boolean(turnOpts.providerLog))
+
+          if (gap) {
+            throw new Error(`${fixture}: ${gap}`) // rejected here, inside the protected section, after idle
+          }
 
           if (stalled) {
             timeline.hold = await cdp.eval('window.__FP_HOLD__ ? { ...window.__FP_HOLD__ } : null')
@@ -339,18 +400,6 @@ export default {
           }
         }
       }
-    }
-
-    const missing = Object.entries(byFixture).filter(([, ts]) => ts.some(t => t.evidence_ms === null || t.final_ms === null || t.settled_ms === null))
-
-    if (missing.length) {
-      throw new Error(`no evidence/answer/settled state painted for ${missing.map(([f]) => f).join(', ')}; is the replay backend connected?`)
-    }
-
-    const unmatched = Object.values(byFixture).flat().filter(t => turnOpts.providerLog && t.generation_ms === null)
-
-    if (unmatched.length) {
-      throw new Error(`no model completion logged for turn(s) ${unmatched.map(t => t.turn).join(', ')} in --provider-log`)
     }
 
     const metrics = {}

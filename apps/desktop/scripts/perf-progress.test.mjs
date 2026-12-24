@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { waitForComposerReady } from './perf/lib/composer-ready.mjs'
 import { progressTimeline } from './perf/lib/progress.mjs'
 import { brokenState, busyToken, missingLoad, send, streamDoneAt, writesShown } from './perf/scenarios/busy-workspace.mjs'
-import { firstProgressRunId, generationDoneAt, holdGate } from './perf/scenarios/first-progress.mjs'
+import firstProgress, { classifyPair, firstProgressRunId, generationDoneAt, holdGate, turnGap } from './perf/scenarios/first-progress.mjs'
 import { turnId } from './perf/lib/turn-log.mjs'
 import { makeTerminalReader } from '../src/app/right-sidebar/terminal/buffer.ts'
 
@@ -376,5 +376,105 @@ describe('turn ids across legs sharing one provider log', () => {
     writeFileSync(log, '{"turn": "x", "replay": "answer", "done_t": 1}\n{"broken": \n')
 
     expect(() => generationDoneAt(log, 'x')).toThrow(SyntaxError)
+  })
+})
+
+describe('first-progress attribution: the user echo is acknowledgement only', () => {
+  const USER = '[data-slot="aui_user-message-root"]'
+  const ANSWER = 'REPLAY-ANSWER the tool-first replay finished and the result is ready.'
+  // A minimal element: innerText is what it paints; children are elements.
+  const el = (slot, innerText, children = []) => ({
+    slot, children,
+    get innerText() { return children.length ? children.map(c => c.innerText).join('\n') : innerText },
+    matches: sel => sel === USER && slot === 'user',
+    querySelector(sel) { return children.find(c => c.matches(sel) || c.querySelector(sel)) ?? null }
+  })
+  const echo = el('user', `[turn:fpmz0a1b2c3d4-1] Reply exactly: ${ANSWER} [replay:tool-first]`)
+  const pairAt = parts => el('pair', '', [echo, ...parts])
+  const tool = el('tool', 'terminal  sleep 2')
+  const reply = el('assistant', ANSWER)
+  const opts = { evidence: ['sleep 2'], answer: ANSWER, userSelector: USER }
+
+  it('classifies echo, tool and answer in paint order from the work only', () => {
+    const steps = [pairAt([]), pairAt([tool]), pairAt([tool, reply])].map(p => classifyPair(p, opts))
+    expect(steps).toEqual([
+      { shown: true, evidence: false, final: false },
+      { shown: true, evidence: true, final: false },
+      { shown: true, evidence: true, final: true }
+    ])
+
+    const submitAt = 1_000
+    const frames = steps.map((c, i) => ({ at: submitAt + [200, 900, 3700][i], ...c, working: i < 2 }))
+    const t = progressTimeline(frames, { submitAt, generationDoneAt: submitAt + 3650 })
+    expect(t).toMatchObject({ ack_ms: 200, evidence_ms: 900, final_ms: 3700, paint_lag_raw_ms: 50 })
+  })
+
+  it('never takes the generated turn tag in the echo as evidence', () => {
+    expect(classifyPair(pairAt([]), { ...opts, evidence: ['turn:fp'] })).toEqual({ shown: true, evidence: false, final: false })
+  })
+})
+
+describe('first-progress turn exits', () => {
+  // A scripted renderer for run(): every turn starts working at Enter; the chat goes idle only after
+  // `idleAfterPolls` idle checks (the live turn outlives the timeout). It logs the order of events.
+  function page({ settles, idleAfterPolls = 3 }) {
+    const p = { events: [], working: false, polls: 0, enters: 0, draft: 0 }
+    p.eval = async expr => {
+      if (expr.includes('freshDraftKey()') && !expr.includes('async')) return `d${p.draft}`
+      if (expr.includes('freshDraftKey()')) { p.draft += 1; return true }
+      if (expr.includes('sessionsSettled')) return { connected: true, sessionsSettled: true, splash: null, composer: true, inert: false, focused: true }
+      if (expr.includes('holds:')) return { holds: true, composerLength: 1, activeElement: null, splash: null }
+      if (expr.includes('querySelectorAll') && expr.endsWith('.length')) return 0
+      if (expr.includes('session-states')) {
+        p.events.push('idle-check')
+        if (p.working && ++p.polls >= idleAfterPolls) p.working = false
+        return !p.working
+      }
+      if (expr.includes('.stop(); return')) {
+        p.events.push('recorder-stopped')
+        const at = p.submitAt
+        return settles ? [{ at: at + 100, shown: true, evidence: false, final: false, working: true },
+          { at: at + 300, shown: true, evidence: true, final: false, working: true },
+          { at: at + 500, shown: true, evidence: true, final: true, working: false }] : [{ at: at + 100, shown: true, evidence: false, final: false, working: true }]
+      }
+      if (expr.includes('const f = window.__FIRST_PROGRESS__.frames')) return { n: 3, done: settles }
+      return true
+    }
+    p.send = async (method, params) => {
+      if (method === 'Input.dispatchKeyEvent' && params.key === 'Enter' && params.type === 'keyDown') {
+        p.enters += 1; p.working = true; p.polls = 0; p.submitAt = Date.now(); p.events.push('enter')
+      }
+    }
+    return p
+  }
+  const log = join(mkdtempSync(join(tmpdir(), 'perf-progress-')), 'requests.jsonl')
+  writeFileSync(log, '')
+
+  it('a turn that misses its deadline while live is rejected after idle, with no next prompt submitted', async () => {
+    const p = page({ settles: false })
+    let workingAtReject = null
+    await expect(firstProgress.run(p, { fixtures: 'cold,warm', rounds: 1, timeoutMs: 400, 'provider-log': log })
+      .catch(e => { workingAtReject = p.working; throw e })).rejects.toThrow(/did not settle within 400 ms/)
+
+    expect(p.enters).toBe(1)
+    expect(workingAtReject).toBe(false)
+    expect(p.events.indexOf('recorder-stopped')).toBeGreaterThan(p.events.indexOf('enter'))
+    expect(p.events.lastIndexOf('idle-check')).toBeGreaterThan(p.events.indexOf('recorder-stopped'))
+  }, 20000)
+
+  it('a settled turn whose log has no completion yet (a clean partial read) is also rejected only after idle', async () => {
+    const p = page({ settles: true })
+    let workingAtReject = null
+    await expect(firstProgress.run(p, { fixtures: 'cold,warm', rounds: 1, timeoutMs: 5000, 'provider-log': log })
+      .catch(e => { workingAtReject = p.working; throw e })).rejects.toThrow(/no model completion logged for turn/)
+
+    expect(p.enters).toBe(1)
+    expect(workingAtReject).toBe(false)
+  }, 20000)
+
+  it('turnGap names the missing piece', () => {
+    expect(turnGap({ turn: 't', evidence_ms: 1, final_ms: 2, settled_ms: 3, generation_ms: null }, true)).toMatch(/no model completion/)
+    expect(turnGap({ turn: 't', evidence_ms: 1, final_ms: null, settled_ms: 3, generation_ms: 1 }, true)).toMatch(/no evidence\/answer\/settled/)
+    expect(turnGap({ turn: 't', evidence_ms: 1, final_ms: 2, settled_ms: 3, generation_ms: null }, false)).toBeNull()
   })
 })

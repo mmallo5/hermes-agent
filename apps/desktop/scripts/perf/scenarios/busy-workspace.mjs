@@ -83,6 +83,9 @@ async function waitFor(cdp, expr, timeoutMs, label) {
 }
 
 const threadHas = text => `(document.querySelector(${JSON.stringify(SELECTORS.threadContent)})?.innerText || '').includes(${JSON.stringify(text)})`
+// An answer check reads assistant messages only: the user's own echo (title + random token) must never
+// stand in for the model's reply.
+const assistantSays = text => `[...document.querySelectorAll(${JSON.stringify(`${SELECTORS.threadContent} ${SELECTORS.assistantMessage}`)})].some(e => e.innerText.includes(${JSON.stringify(text)}))`
 
 // The model's own completion time for this run's tool-heavy turn (epoch ms), matched by turn id;
 // the latest line when a retried stream logged the turn again.
@@ -98,7 +101,7 @@ async function seedChats(cdp, token, { readyTimeoutMs }) {
   const titleA = `turn:${token}`
   await newChat(cdp)
   await send(cdp, titleB, { readyTimeoutMs })
-  await waitFor(cdp, threadHas('done'), 30000, 'chat B answered')
+  await waitFor(cdp, assistantSays('done'), 30000, 'chat B answered')
   const hashB = await cdp.eval('location.hash')
 
   await newChat(cdp)
