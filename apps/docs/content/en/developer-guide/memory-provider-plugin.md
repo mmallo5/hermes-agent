@@ -289,7 +289,11 @@ later request, until compression drops or summarizes it. So before injecting, He
 fact that a recall block the next request still sends already shows. A fact is a bullet (`- text`)
 together with every indented line beneath it (details, provenance, a loose list's indented line),
 under **the same heading path**: every non-bullet line at column 0 above it in your block (headings,
-labels, prose). A changed detail, or the same bullet under another parent heading, is a new fact.
+labels, prose). A changed detail, the same bullet under another parent heading, or a nested child
+moved under another parent by indentation alone is a new fact (indentation counts relative to the
+bullet). Only blocks Hermes itself injected count as visible: a recall block a user pasted into a
+message, typed into an image turn or that a release before this rule wrote is never a reason to leave
+a fact out, though any such block showing a different fact still makes earlier copies stale.
 Nothing is injected when every fact and heading of the new block is already visible. A fact is only
 left out while it is still the latest word: if a later block shows a fact your provider no longer
 returns (a possible correction), the earlier facts are injected again, so a value that changes back
@@ -306,7 +310,8 @@ Each `prefetch_all()` records one content-free reason per provider, readable as
 nothing), `truncated` (cut by the spill cap), `timed_out`, `skipped_stuck` (an earlier call is
 still running), `failed` (your `prefetch()` raised) or `refused` (the caller is not the agent your
 instance is bound to). A turn with no semantic signal ("thanks", "continue") asks no provider and
-logs `skipped`. A turn whose recall was entirely already visible logs `already_visible`.
+logs `skipped`. A turn whose first request carries no recall the model lacks logs `already_visible`;
+otherwise the recall indicator is shown, once, as that request goes out.
 The line never carries the query, the recalled text or a count of what was left out.
 
 ## Pre-Compress Checkpoints (fail-closed)
